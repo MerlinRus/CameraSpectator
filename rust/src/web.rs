@@ -1,6 +1,6 @@
 //! On-demand HTTP service. Only a camera check owns the detector and recorder session.
 use crate::{
-    camera::{Camera, Config},
+    camera::{Camera, Capture, Config},
     draw::annotate,
     vision::Engine,
 };
@@ -24,7 +24,7 @@ struct Progress {
 }
 struct App {
     config: Config,
-    engine: Mutex<Engine>,
+    engines: Mutex<Vec<Engine>>,
     password: Mutex<String>,
     status: Mutex<Value>,
     progress: Mutex<Progress>,
@@ -44,8 +44,64 @@ fn clock() -> String {
         % 86400;
     format!("{:02}:{:02}:{:02} МСК", t / 3600, t / 60 % 60, t % 60)
 }
-fn run(
+#[derive(Default)]
+struct FrameResult {
+    checked: Option<Value>,
+    photo: Option<String>,
+    failed: Option<&'static str>,
+    reused: bool,
+    overview: bool,
+}
+
+fn analyze(
     engine: &mut Engine,
+    ch: u8,
+    taken: String,
+    capture: Result<Capture>,
+    all: bool,
+) -> Result<FrameResult> {
+    let mut result = FrameResult::default();
+    let mut frame = capture?.decode()?;
+    let label = if engine.same_view(&frame, ch) {
+        let (boxes, reused, overview) = engine.detect_for_check(&frame, ch, !all)?;
+        let gaps = engine.calibration.gaps(ch, &boxes);
+        result.reused = reused;
+        result.overview = overview;
+        result.checked = Some(
+            json!({"time":taken,"cars":if overview{None}else{Some(boxes.len())},
+            "gaps":gaps.len(),"overview_only":overview}),
+        );
+        if !all && gaps.is_empty() {
+            return Ok(result);
+        }
+        let excluded = if all {
+            engine
+                .calibration
+                .excluded
+                .get(&ch)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        } else {
+            &[]
+        };
+        annotate(&mut frame, &boxes, &gaps, excluded);
+        format!("машин: {}, возможных мест: {}", boxes.len(), gaps.len())
+    } else {
+        result.failed = Some("не совпали ориентиры");
+        if !all {
+            return Ok(result);
+        }
+        "ракурс не подтверждён, кадр без разметки".into()
+    };
+    let preview = image::imageops::resize(&frame, 1280, 720, image::imageops::FilterType::Triangle);
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, 82).encode_image(&preview)?;
+    result.photo=Some(format!("<figure><figcaption>Канал {ch} · {taken} · {label}</figcaption><img alt=\"Свежий снимок канала {ch}\" src=\"data:image/jpeg;base64,{}\"></figure>",STANDARD.encode(bytes)));
+    Ok(result)
+}
+
+fn run(
+    engines: &mut [Engine],
     cfg: &Config,
     password: &str,
     all: bool,
@@ -53,15 +109,44 @@ fn run(
 ) -> Result<(Reply, Value)> {
     let now = Instant::now();
     let mut camera = Camera::login(cfg, password)?;
-    let (tx, rx) = mpsc::sync_channel(2);
     let mut checked = serde_json::Map::new();
     let mut failed = serde_json::Map::new();
     let mut photos = Vec::new();
     let mut reused = 0;
+    let mut overviews = 0;
+    let mut pending = std::collections::BTreeMap::new();
+    let mut next = 0;
     std::thread::scope(|scope| {
+        let (results, completed) = mpsc::channel();
+        let mut inputs = Vec::new();
+        for engine in engines {
+            let (tx, rx) = mpsc::sync_channel(2);
+            inputs.push(tx);
+            let results = results.clone();
+            scope.spawn(move || {
+                for (index, ch, taken, capture) in rx {
+                    let frame = analyze(engine, ch, taken, capture, all).unwrap_or_else(|err| {
+                        let reason = if err.to_string().starts_with("Просмотр отклонён")
+                        {
+                            "просмотр отклонён"
+                        } else {
+                            "не удалось получить или обработать кадр"
+                        };
+                        FrameResult {
+                            failed: Some(reason),
+                            ..Default::default()
+                        }
+                    });
+                    if results.send((index, (ch, frame))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(results);
         scope.spawn(move || {
             let mut closed = false;
-            for &ch in &cfg.channels {
+            for (index, &ch) in cfg.channels.iter().enumerate() {
                 let capture = if closed {
                     Err(anyhow::anyhow!("Соединение прервано"))
                 } else {
@@ -70,66 +155,39 @@ fn run(
                 if let Err(e) = &capture {
                     closed = !e.to_string().starts_with("Просмотр отклонён");
                 }
-                if tx.send((ch, clock(), capture)).is_err() {
+                // Stable assignment keeps each channel's validated cache on the same worker.
+                if inputs[index % inputs.len()]
+                    .send((index, ch, clock(), capture))
+                    .is_err()
+                {
                     break;
                 }
             }
         });
-        for (ch, taken, capture) in rx {
-            let before = photos.len();
-            let result = (|| -> Result<()> {
-                let mut frame = capture?.decode()?;
-                let valid = engine.same_view(&frame, ch);
-                let label = if valid {
-                    let (boxes, hit) = engine.detect(&frame, ch)?;
-                    reused += usize::from(hit);
-                    let gaps = engine.calibration.gaps(ch, &boxes);
-                    checked.insert(
-                        ch.to_string(),
-                        json!({"time":taken,"cars":boxes.len(),"gaps":gaps.len()}),
-                    );
-                    if !all && gaps.is_empty() {
-                        return Ok(());
+        for (index, frame) in completed {
+            pending.insert(index, frame);
+            while let Some((ch, frame)) = pending.remove(&next) {
+                next += 1;
+                if let Some(value) = frame.checked {
+                    checked.insert(ch.to_string(), value);
+                }
+                if let Some(reason) = frame.failed {
+                    failed.insert(ch.to_string(), json!(reason));
+                }
+                reused += usize::from(frame.reused);
+                overviews += usize::from(frame.overview);
+                let mut view = progress.lock().unwrap();
+                view.done += 1;
+                if let Some(photo) = frame.photo {
+                    if !view.id.is_empty() {
+                        view.photos.push(photo.clone());
                     }
-                    let excluded = if all {
-                        engine
-                            .calibration
-                            .excluded
-                            .get(&ch)
-                            .map(Vec::as_slice)
-                            .unwrap_or_default()
-                    } else {
-                        &[]
-                    };
-                    annotate(&mut frame, &boxes, &gaps, excluded);
-                    format!("машин: {}, возможных мест: {}", boxes.len(), gaps.len())
-                } else {
-                    failed.insert(ch.to_string(), json!("не совпали ориентиры"));
-                    if !all {
-                        return Ok(());
-                    }
-                    "ракурс не подтверждён, кадр без разметки".into()
-                };
-                let mut bytes = Vec::new();
-                JpegEncoder::new_with_quality(&mut bytes, 88).encode_image(&frame)?;
-                photos.push(format!("<figure><figcaption>Канал {ch} · {taken} · {label}</figcaption><img alt=\"Свежий снимок канала {ch}\" src=\"data:image/jpeg;base64,{}\"></figure>",STANDARD.encode(bytes)));
-                Ok(())
-            })();
-            if let Err(e) = result {
-                let reason = if e.to_string().starts_with("Просмотр отклонён") {
-                    "просмотр отклонён"
-                } else {
-                    "не удалось получить или обработать кадр"
-                };
-                failed.insert(ch.to_string(), json!(reason));
-            }
-            let mut view = progress.lock().unwrap();
-            view.done += 1;
-            if !view.id.is_empty() && before < photos.len() {
-                view.photos.push(photos[before].clone());
+                    photos.push(photo);
+                }
             }
         }
     });
+    ensure!(next == cfg.channels.len(), "incomplete camera check");
     let warning = if failed.is_empty() {
         String::new()
     } else {
@@ -168,7 +226,7 @@ fn run(
     };
     Ok((
         reply,
-        json!({"state":if failed.is_empty(){"ok"}else{"partial"},"checked":checked,"failed":failed,"photos":photos.len(),"reused":reused,"elapsed_ms":now.elapsed().as_millis()}),
+        json!({"state":if failed.is_empty(){"ok"}else{"partial"},"checked":checked,"failed":failed,"photos":photos.len(),"reused":reused,"overview_only":overviews,"elapsed_ms":now.elapsed().as_millis()}),
     ))
 }
 impl App {
@@ -223,7 +281,7 @@ impl App {
         {
             return plain(403, "Обновите страницу.");
         }
-        let Ok(mut engine) = self.engine.try_lock() else {
+        let Ok(mut engine) = self.engines.try_lock() else {
             return plain(409, "Предыдущая проверка ещё выполняется.");
         };
         let mut data = Vec::new();
@@ -296,9 +354,17 @@ pub fn serve() -> Result<()> {
     );
     let mut nonce = [0u8; 32];
     getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
+    let workers = std::env::var("PARKING_WORKERS")
+        .unwrap_or_else(|_| "2".into())
+        .parse::<usize>()?;
+    ensure!((1..=2).contains(&workers), "PARKING_WORKERS must be 1 or 2");
+    let mut engines = vec![engine];
+    if workers == 2 && config.channels.len() > 1 {
+        engines.push(Engine::load()?);
+    }
     let app = Arc::new(App {
         config,
-        engine: Mutex::new(engine),
+        engines: Mutex::new(engines),
         status: Mutex::new(json!({"state":"waiting"})),
         progress: Mutex::default(),
         password: Mutex::new(std::env::var("PARKING_CAMERA_PASSWORD").unwrap_or_default()),

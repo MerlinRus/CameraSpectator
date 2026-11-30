@@ -23,6 +23,8 @@ fn occupied_row_and_removed_sedan() {
     ];
     assert!(cal.gaps(8, &boxes).is_empty());
     boxes.remove(4);
+    assert!(!cal.rows[&8][0].clearly_full(&boxes));
+    assert!(!cal.rows[&8][0].clearly_full(&[]));
     let gaps = cal.gaps(8, &boxes);
     assert_eq!(gaps.len(), 1);
     let x = gaps[0].iter().map(|p| p[0]).sum::<f32>() / 4.;

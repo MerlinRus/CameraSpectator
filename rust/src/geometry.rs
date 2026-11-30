@@ -25,7 +25,7 @@ impl Row {
         (self.span[0]..=self.span[1]).contains(&x)
             && (b[3] - self.at(self.rear, x)).abs() < self.tolerance
     }
-    fn gaps(&self, boxes: &[Rect]) -> Vec<Polygon> {
+    fn intervals(&self, boxes: &[Rect]) -> Vec<Point> {
         let mut intervals: Vec<Point> = boxes
             .iter()
             .copied()
@@ -39,6 +39,24 @@ impl Row {
             .collect();
         intervals.extend(self.span.map(|x| [x, x]));
         intervals.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        intervals
+    }
+
+    // Require clearance even for a car 25% narrower than the configured minimum.
+    // The full detector handles every borderline interval and row edge.
+    pub fn clearly_full(&self, boxes: &[Rect]) -> bool {
+        let intervals = self.intervals(boxes);
+        let mut end = intervals[0][1];
+        for &[start, next_end] in &intervals[1..] {
+            if start - end >= 0.75 * self.at(self.needed, (end + start) / 2.) {
+                return false;
+            }
+            end = end.max(next_end);
+        }
+        true
+    }
+    fn gaps(&self, boxes: &[Rect]) -> Vec<Polygon> {
+        let intervals = self.intervals(boxes);
         let mut end = intervals[0][1];
         let mut gaps = Vec::new();
         for [start, next_end] in intervals.into_iter().skip(1) {
@@ -98,6 +116,8 @@ pub fn intersects(a: &Polygon, b: &Polygon) -> bool {
 }
 #[derive(Deserialize)]
 pub struct Calibration {
+    #[serde(default)]
+    pub detection_bands: BTreeMap<u8, [u32; 2]>,
     pub rows: BTreeMap<u8, Vec<Row>>,
     pub anchors: BTreeMap<u8, Vec<[u32; 4]>>,
     pub foreground: BTreeMap<u8, Vec<Polygon>>,

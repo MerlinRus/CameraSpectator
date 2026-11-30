@@ -11,6 +11,7 @@
 !/rust/Cargo.toml
 !/rust/Cargo.lock
 !/rust/calibration.json
+!/rust/prepare_rows.py
 !/rust/src/
 !/rust/src/*.rs
 !/rust/tests/

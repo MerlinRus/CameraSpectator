@@ -12,7 +12,8 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     mem_limit: 650m
-    cpus: 1.5
+    cpus: 2
+    cpu_shares: 512
     healthcheck:
       test: ["CMD", "parking", "health"]
       interval: 30s

@@ -116,11 +116,14 @@ impl Bot {
             FREE | "/free" => false,
             _ => return self.text(chat, "Выберите, какие кадры парковки показать."),
         };
-        self.text(
-            chat,
-            "Проверяю парковку. Получение кадров обычно занимает около 40 секунд.",
-        )?;
-        let result = match check(all) {
+        self.text(chat, "Проверяю парковку…")?;
+        let mut first_sent = None;
+        let result = match check(all, |photo| {
+            if self.upload(chat, std::slice::from_ref(photo)).is_ok() {
+                first_sent = Some(photo.caption.clone());
+                eprintln!("First parking photo delivered");
+            }
+        }) {
             Ok(r) => r,
             Err(_) => {
                 return self.text(
@@ -132,7 +135,13 @@ impl Bot {
         if let Some(text) = result.text {
             self.text(chat, &text)?;
         }
-        for group in result.photos.chunks(10) {
+        let skip = usize::from(
+            result
+                .photos
+                .first()
+                .is_some_and(|p| Some(&p.caption) == first_sent.as_ref()),
+        );
+        for group in result.photos[skip..].chunks(10) {
             self.upload(chat, group)?;
         }
         eprintln!(

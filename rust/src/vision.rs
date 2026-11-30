@@ -68,9 +68,21 @@ fn stationary(a: &GrayImage, b: &GrayImage) -> bool {
     }
     true
 }
+fn suppress(candidates: &mut [(f32, Rect)]) -> Vec<Rect> {
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut boxes = Vec::new();
+    for &(_, b) in candidates.iter() {
+        if boxes.iter().all(|other| iou(b, *other) < 0.45) {
+            boxes.push(b);
+        }
+    }
+    boxes
+}
+
 pub struct Engine {
     pub calibration: Calibration,
     session: Session,
+    dynamic_rows: bool,
     input: Vec<f32>,
     landmarks: HashMap<u8, GrayImage>,
     edge: GrayImage,
@@ -84,13 +96,19 @@ impl Engine {
             landmarks.insert(*ch, image::open(format!("landmarks-{ch}.png"))?.to_luma8());
         }
         let edge = image::open("edge-car-5.png")?.to_luma8();
+        let dynamic_rows = std::path::Path::new("yolox-rows.onnx").is_file();
         let session = Session::builder()?
             .with_intra_threads(1)?
             .with_inter_threads(1)?
-            .commit_from_file("yolox.onnx")?;
+            .commit_from_file(if dynamic_rows {
+                "yolox-rows.onnx"
+            } else {
+                "yolox.onnx"
+            })?;
         Ok(Self {
             calibration,
             session,
+            dynamic_rows,
             input: vec![114.; PLANE * 3],
             landmarks,
             edge,
@@ -106,13 +124,23 @@ impl Engine {
         )
     }
     pub fn detect(&mut self, frame: &RgbImage, ch: u8) -> Result<(Vec<Rect>, bool)> {
+        let (boxes, reused, _) = self.detect_for_check(frame, ch, false)?;
+        Ok((boxes, reused))
+    }
+
+    pub fn detect_for_check(
+        &mut self,
+        frame: &RgbImage,
+        ch: u8,
+        allow_overview: bool,
+    ) -> Result<(Vec<Rect>, bool, bool)> {
         let signature =
             imageops::grayscale(&imageops::resize(frame, 240, 135, FilterType::Triangle));
         if let Some(old) = self.cache.get(&ch) {
             if old.time.elapsed() < Duration::from_secs(90)
                 && stationary(&signature, &old.signature)
             {
-                return Ok((old.boxes.clone(), true));
+                return Ok((old.boxes.clone(), true, false));
             }
         }
         let (top, bottom) = match ch {
@@ -134,15 +162,44 @@ impl Engine {
                 height as usize,
                 &mut self.input,
             );
-            let tensor =
-                TensorRef::from_array_view(([1usize, 3, SIDE, SIDE], self.input.as_slice()))?;
+            // Keep the original scale and feature-grid alignment. Discard only
+            // rows outside the calibrated band plus one stride of context.
+            let (first, last) = if self.dynamic_rows {
+                self.calibration
+                    .detection_bands
+                    .get(&ch)
+                    .map_or((0, SIDE), |&[lo, hi]| {
+                        let feature =
+                            |y: u32| ((y as f64 - top as f64) * scale / 32.).clamp(0., 20.);
+                        (
+                            ((feature(lo).floor() as usize).saturating_sub(1) * 32),
+                            ((feature(hi).ceil() as usize + 1) * 32).min(SIDE),
+                        )
+                    })
+            } else {
+                (0, SIDE)
+            };
+            ensure!(last > first, "invalid parking band");
+            let net_height = last - first;
+            let plane = net_height * SIDE;
+            for c in 0..3 {
+                let src = c * PLANE + first * SIDE;
+                self.input.copy_within(src..src + plane, c * plane);
+            }
+            let tensor = TensorRef::from_array_view((
+                [1usize, 3, net_height, SIDE],
+                &self.input[..3 * plane],
+            ))?;
             let outputs = self.session.run(ort::inputs![tensor])?;
             let (_, preds) = outputs[0].try_extract_tensor::<f32>()?;
-            ensure!(preds.len() == 8400 * 85, "unexpected YOLOX output");
+            ensure!(
+                preds.len() == 8400 * net_height / SIDE * 85,
+                "unexpected YOLOX output"
+            );
             let mut rows = preds.chunks_exact(85);
             for stride in [8, 16, 32] {
                 let n = SIDE / stride;
-                for (i, p) in rows.by_ref().take(n * n).enumerate() {
+                for (i, p) in rows.by_ref().take(n * (net_height / stride)).enumerate() {
                     let score = p[4] * p[7].max(p[8]).max(p[10]).max(p[12]);
                     if score < if ch == 5 { 0.075 } else { 0.16 } {
                         continue;
@@ -150,7 +207,7 @@ impl Engine {
                     let factor = stride as f32 / scale as f32;
                     let (cx, cy) = (
                         (p[0] + (i % n) as f32) * factor,
-                        (p[1] + (i / n) as f32) * factor,
+                        (p[1] + (i / n) as f32) * factor + first as f32 / scale as f32,
                     );
                     let (w, h) = (p[2].exp() * factor, p[3].exp() * factor);
                     let (left, right) = (cx - w / 2., cx + w / 2.);
@@ -174,14 +231,23 @@ impl Engine {
                     }
                 }
             }
-        }
-        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut boxes = Vec::new();
-        for (_, b) in candidates {
-            if boxes.iter().all(|other| iou(b, *other) < 0.45) {
-                boxes.push(b);
+            if allow_overview && width == 1920 && !self.calibration.foreground.contains_key(&ch) {
+                let mut strong: Vec<_> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|(s, _)| *s >= 0.65)
+                    .collect();
+                let boxes = suppress(&mut strong);
+                if !boxes.is_empty()
+                    && self.calibration.rows[&ch]
+                        .iter()
+                        .all(|row| row.clearly_full(&boxes))
+                {
+                    return Ok((boxes, false, true));
+                }
             }
         }
+        let mut boxes = suppress(&mut candidates);
         if ch == 5
             && !boxes.iter().any(|b| self.calibration.covers(*b, 2))
             && matches(frame, &self.calibration.edge_patches, &self.edge, 0.85)
@@ -197,7 +263,7 @@ impl Engine {
                 time: Instant::now(),
             },
         );
-        Ok((boxes, false))
+        Ok((boxes, false, false))
     }
 }
 #[cfg(test)]
