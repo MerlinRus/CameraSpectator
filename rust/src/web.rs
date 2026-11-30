@@ -1,0 +1,336 @@
+//! On-demand HTTP service. Only a camera check owns the detector and recorder session.
+use crate::{
+    camera::{Camera, Config},
+    draw::annotate,
+    vision::Engine,
+};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use image::codecs::jpeg::JpegEncoder;
+use serde_json::{json, Value};
+use std::{
+    io::Read,
+    sync::{mpsc, Arc, Mutex},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+#[derive(Default)]
+struct Progress {
+    id: String,
+    done: usize,
+    total: usize,
+    photos: Vec<String>,
+}
+struct App {
+    config: Config,
+    engine: Mutex<Engine>,
+    password: Mutex<String>,
+    status: Mutex<Value>,
+    progress: Mutex<Progress>,
+    token: String,
+    page: String,
+}
+struct Reply(u16, &'static str, String);
+fn plain(code: u16, s: impl Into<String>) -> Reply {
+    Reply(code, "text/plain", s.into())
+}
+fn clock() -> String {
+    let t = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        + 10800)
+        % 86400;
+    format!("{:02}:{:02}:{:02} МСК", t / 3600, t / 60 % 60, t % 60)
+}
+fn run(
+    engine: &mut Engine,
+    cfg: &Config,
+    password: &str,
+    all: bool,
+    progress: &Mutex<Progress>,
+) -> Result<(Reply, Value)> {
+    let now = Instant::now();
+    let mut camera = Camera::login(cfg, password)?;
+    let (tx, rx) = mpsc::sync_channel(2);
+    let mut checked = serde_json::Map::new();
+    let mut failed = serde_json::Map::new();
+    let mut photos = Vec::new();
+    let mut reused = 0;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut closed = false;
+            for &ch in &cfg.channels {
+                let capture = if closed {
+                    Err(anyhow::anyhow!("Соединение прервано"))
+                } else {
+                    camera.capture(ch)
+                };
+                if let Err(e) = &capture {
+                    closed = !e.to_string().starts_with("Просмотр отклонён");
+                }
+                if tx.send((ch, clock(), capture)).is_err() {
+                    break;
+                }
+            }
+        });
+        for (ch, taken, capture) in rx {
+            let before = photos.len();
+            let result = (|| -> Result<()> {
+                let mut frame = capture?.decode()?;
+                let valid = engine.same_view(&frame, ch);
+                let label = if valid {
+                    let (boxes, hit) = engine.detect(&frame, ch)?;
+                    reused += usize::from(hit);
+                    let gaps = engine.calibration.gaps(ch, &boxes);
+                    checked.insert(
+                        ch.to_string(),
+                        json!({"time":taken,"cars":boxes.len(),"gaps":gaps.len()}),
+                    );
+                    if !all && gaps.is_empty() {
+                        return Ok(());
+                    }
+                    let excluded = if all {
+                        engine
+                            .calibration
+                            .excluded
+                            .get(&ch)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default()
+                    } else {
+                        &[]
+                    };
+                    annotate(&mut frame, &boxes, &gaps, excluded);
+                    format!("машин: {}, возможных мест: {}", boxes.len(), gaps.len())
+                } else {
+                    failed.insert(ch.to_string(), json!("не совпали ориентиры"));
+                    if !all {
+                        return Ok(());
+                    }
+                    "ракурс не подтверждён, кадр без разметки".into()
+                };
+                let mut bytes = Vec::new();
+                JpegEncoder::new_with_quality(&mut bytes, 88).encode_image(&frame)?;
+                photos.push(format!("<figure><figcaption>Канал {ch} · {taken} · {label}</figcaption><img alt=\"Свежий снимок канала {ch}\" src=\"data:image/jpeg;base64,{}\"></figure>",STANDARD.encode(bytes)));
+                Ok(())
+            })();
+            if let Err(e) = result {
+                let reason = if e.to_string().starts_with("Просмотр отклонён") {
+                    "просмотр отклонён"
+                } else {
+                    "не удалось получить или обработать кадр"
+                };
+                failed.insert(ch.to_string(), json!(reason));
+            }
+            let mut view = progress.lock().unwrap();
+            view.done += 1;
+            if !view.id.is_empty() && before < photos.len() {
+                view.photos.push(photos[before].clone());
+            }
+        }
+    });
+    let warning = if failed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Не удалось проверить: {}",
+            cfg.channels
+                .iter()
+                .filter_map(|ch| failed
+                    .get(&ch.to_string())
+                    .and_then(Value::as_str)
+                    .map(|why| format!("{ch} ({why})")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let reply = if photos.is_empty() {
+        if failed.is_empty() {
+            plain(200, "Свободных мест нет")
+        } else {
+            plain(503, warning)
+        }
+    } else {
+        Reply(
+            200,
+            "text/html",
+            format!(
+                "{}{}",
+                if warning.is_empty() {
+                    String::new()
+                } else {
+                    format!("<p>{warning}</p>")
+                },
+                photos.concat()
+            ),
+        )
+    };
+    Ok((
+        reply,
+        json!({"state":if failed.is_empty(){"ok"}else{"partial"},"checked":checked,"failed":failed,"photos":photos.len(),"reused":reused,"elapsed_ms":now.elapsed().as_millis()}),
+    ))
+}
+impl App {
+    fn handle(&self, req: &mut Request) -> Reply {
+        let header = |name: &str| {
+            req.headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+                .map(|h| h.value.as_str())
+        };
+        if !matches!(header("Host"), Some("localhost:8765" | "127.0.0.1:8765")) {
+            return plain(403, "Только локальный доступ.");
+        }
+        if req.method() == &Method::Get && req.url().starts_with("/progress?") {
+            if header("X-Parking-Token") != Some(&self.token) {
+                return plain(403, "Обновите страницу.");
+            }
+            let args: std::collections::HashMap<_, _> =
+                form_urlencoded::parse(&req.url().as_bytes()["/progress?".len()..]).collect();
+            let view = self.progress.lock().unwrap();
+            if view.id.is_empty() || args.get("id").map(|v| v.as_ref()) != Some(view.id.as_str()) {
+                return plain(404, "");
+            }
+            let after = args.get("after").and_then(|v| v.parse().ok()).unwrap_or(0);
+            return Reply(200,"application/json",json!({"done":view.done,"total":view.total,"photos":view.photos.get(after..).unwrap_or_default()}).to_string());
+        }
+        if req.method() == &Method::Get {
+            return match req.url() {
+                "/" => Reply(
+                    200,
+                    "text/html",
+                    self.page.replace("TOKEN_VALUE", &self.token).replace(
+                        "PASSWORD_REQUIRED",
+                        if self.password.lock().unwrap().is_empty() {
+                            "required"
+                        } else {
+                            ""
+                        },
+                    ),
+                ),
+                "/status" => Reply(
+                    200,
+                    "application/json",
+                    self.status.lock().unwrap().to_string(),
+                ),
+                _ => plain(404, ""),
+            };
+        }
+        if req.method() != &Method::Post
+            || req.url() != "/check"
+            || header("X-Parking-Token") != Some(&self.token)
+        {
+            return plain(403, "Обновите страницу.");
+        }
+        let Ok(mut engine) = self.engine.try_lock() else {
+            return plain(409, "Предыдущая проверка ещё выполняется.");
+        };
+        let mut data = Vec::new();
+        if req.as_reader().take(4097).read_to_end(&mut data).is_err() || data.len() > 4096 {
+            return plain(400, "Неверный запрос.");
+        }
+        let mut password = self.password.lock().unwrap().clone();
+        let mut all = false;
+        let mut id = String::new();
+        for (k, v) in form_urlencoded::parse(&data) {
+            match k.as_ref() {
+                "password" if !v.is_empty() => password = v.into_owned(),
+                "view" => all = v == "all",
+                "id" if v.len() <= 64
+                    && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') =>
+                {
+                    id = v.into_owned()
+                }
+                _ => {}
+            }
+        }
+        if password.is_empty() {
+            return plain(401, "Введите пароль регистратора.");
+        }
+        *self.status.lock().unwrap() = json!({"state":"checking"});
+        *self.progress.lock().unwrap() = Progress {
+            id,
+            total: self.config.channels.len(),
+            ..Default::default()
+        };
+        let result = run(&mut engine, &self.config, &password, all, &self.progress);
+        *self.progress.lock().unwrap() = Progress::default();
+        match result {
+            Ok((reply, status)) => {
+                *self.password.lock().unwrap() = password;
+                *self.status.lock().unwrap() = status;
+                reply
+            }
+            Err(e) => {
+                let rejected = e.to_string() == "Регистратор отклонил вход";
+                if rejected {
+                    self.password.lock().unwrap().clear();
+                }
+                *self.status.lock().unwrap() =
+                    json!({"state":if rejected{"login_error"}else{"error"}});
+                if rejected {
+                    plain(401, "Регистратор отклонил вход. Проверьте пароль.")
+                } else {
+                    plain(503, "Не удалось подключиться к регистратору.")
+                }
+            }
+        }
+    }
+}
+pub fn serve() -> Result<()> {
+    let raw = std::fs::read_to_string("camera.local.json")?;
+    let config: Config = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+    let engine = Engine::load()?;
+    ensure!(
+        !config.channels.is_empty()
+            && config
+                .channels
+                .iter()
+                .all(|c| engine.calibration.rows.contains_key(c)),
+        "Некорректный список каналов"
+    );
+    ensure!(
+        matches!(config.mode.as_str(), "jpeg" | "first_frame"),
+        "Неизвестный режим камеры"
+    );
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
+    let app = Arc::new(App {
+        config,
+        engine: Mutex::new(engine),
+        status: Mutex::new(json!({"state":"waiting"})),
+        progress: Mutex::default(),
+        password: Mutex::new(std::env::var("PARKING_CAMERA_PASSWORD").unwrap_or_default()),
+        page: std::fs::read_to_string("live.html")?,
+        token: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
+    });
+    let address = std::env::var("PARKING_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let server = Arc::new(
+        Server::http((address.as_str(), 8765))
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("HTTP listener")?,
+    );
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let app = Arc::clone(&app);
+            let server = Arc::clone(&server);
+            scope.spawn(move || {
+                for mut req in server.incoming_requests() {
+                    let Reply(code, mime, text) = app.handle(&mut req);
+                    let mut response = Response::from_string(text).with_status_code(code);
+                    for (k, v) in [
+                        ("Content-Type", format!("{mime}; charset=utf-8")),
+                        ("Cache-Control", "no-store".into()),
+                        ("X-Frame-Options", "DENY".into()),
+                        ("X-Content-Type-Options", "nosniff".into()),
+                    ] {
+                        response.add_header(Header::from_bytes(k, v).unwrap());
+                    }
+                    let _ = req.respond(response);
+                }
+            });
+        }
+    });
+    Ok(())
+}

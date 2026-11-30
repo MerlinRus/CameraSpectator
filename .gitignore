@@ -1,0 +1,25 @@
+# Default-deny publishing. New tracked paths require an explicit choice.
+*
+!/.gitignore
+!/.dockerignore
+!/Dockerfile
+!/compose.yaml
+!/README.md
+!/live.html
+!/camera.example.json
+!/rust/
+!/rust/Cargo.toml
+!/rust/Cargo.lock
+!/rust/calibration.json
+!/rust/src/
+!/rust/src/*.rs
+!/rust/tests/
+!/rust/tests/*.rs
+!/rust/examples/
+!/rust/examples/*.rs
+!/.github/
+!/.github/workflows/
+!/.github/workflows/ci.yml
+!/Парковка онлайн.cmd
+!/Проверить парковку.cmd
+!/rust/inspect.ps1

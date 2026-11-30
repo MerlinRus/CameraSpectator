@@ -1,0 +1,7 @@
+{
+  "host": "192.0.2.10",
+  "port": 34567,
+  "username": "camera-viewer",
+  "channels": [9, 8, 12, 7, 13, 6, 14, 5],
+  "mode": "first_frame"
+}

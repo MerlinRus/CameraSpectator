@@ -1,0 +1,13 @@
+*
+!Dockerfile
+!rust/
+rust/*
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/calibration.json
+!rust/src/
+!rust/src/**
+!live.html
+!yolox.onnx
+!landmarks-*.png
+!edge-car-5.png

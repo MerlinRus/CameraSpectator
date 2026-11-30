@@ -1,0 +1,20 @@
+services:
+  parking:
+    build: .
+    restart: unless-stopped
+    environment:
+      PARKING_BIND: 0.0.0.0
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./camera.local.json:/app/camera.local.json:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 650m
+    cpus: 1.5
+    healthcheck:
+      test: ["CMD", "parking", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

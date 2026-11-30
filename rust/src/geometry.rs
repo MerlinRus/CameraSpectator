@@ -1,0 +1,162 @@
+//! Parking footprints, perspective and excluded areas in reference-frame coordinates.
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+pub type Rect = [f32; 4];
+pub type Point = [f32; 2];
+pub type Polygon = Vec<Point>;
+#[derive(Deserialize)]
+pub struct Row {
+    span: Point,
+    rear: Point,
+    shift: Point,
+    width: Point,
+    needed: Point,
+    depth: Point,
+    tolerance: f32,
+}
+impl Row {
+    fn at(&self, pair: Point, x: f32) -> f32 {
+        let t = ((x - self.span[0]) / (self.span[1] - self.span[0])).clamp(0., 1.);
+        pair[0] + t * (pair[1] - pair[0])
+    }
+    pub fn contains(&self, b: Rect) -> bool {
+        let x = (b[0] + b[2]) / 2.;
+        (self.span[0]..=self.span[1]).contains(&x)
+            && (b[3] - self.at(self.rear, x)).abs() < self.tolerance
+    }
+    fn gaps(&self, boxes: &[Rect]) -> Vec<Polygon> {
+        let mut intervals: Vec<Point> = boxes
+            .iter()
+            .copied()
+            .filter(|b| self.contains(*b))
+            .map(|b| {
+                let x = (b[0] + b[2]) / 2.;
+                let shift = self.at(self.shift, x);
+                let width = self.at(self.width, x).max(b[2] - b[0] - shift.abs());
+                [x - (shift + width) / 2., x + (width - shift) / 2.]
+            })
+            .collect();
+        intervals.extend(self.span.map(|x| [x, x]));
+        intervals.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut end = intervals[0][1];
+        let mut gaps = Vec::new();
+        for [start, next_end] in intervals.into_iter().skip(1) {
+            let middle = (start + end) / 2.;
+            let needed = self.at(self.needed, middle);
+            if start - end >= needed {
+                let left = middle - needed / 2.;
+                let right = middle + needed / 2.;
+                let rear = |x| [x, self.at(self.rear, x)];
+                let front = |x| {
+                    [
+                        x + self.at(self.shift, x),
+                        self.at(self.rear, x) - self.at(self.depth, x),
+                    ]
+                };
+                let shape = vec![rear(left), front(left), front(right), rear(right)];
+                if shape
+                    .iter()
+                    .all(|p| (self.span[0]..=self.span[1]).contains(&p[0]))
+                {
+                    gaps.push(shape);
+                }
+            }
+            end = end.max(next_end);
+        }
+        gaps
+    }
+}
+/// Intersection over union of axis-aligned detections.
+/// ```
+/// assert_eq!(parking::geometry::iou([0.,0.,4.,4.], [2.,0.,4.,4.]), 0.5);
+/// ```
+pub fn iou(a: Rect, b: Rect) -> f32 {
+    let overlap =
+        (a[2].min(b[2]) - a[0].max(b[0])).max(0.) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.);
+    overlap / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - overlap).max(1.)
+}
+pub fn intersects(a: &Polygon, b: &Polygon) -> bool {
+    for poly in [a, b] {
+        for (p, q) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+            let axis = [p[1] - q[1], q[0] - p[0]];
+            let interval = |pts: &Polygon| {
+                pts.iter()
+                    .map(|t| t[0] * axis[0] + t[1] * axis[1])
+                    .fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], x| {
+                        [lo.min(x), hi.max(x)]
+                    })
+            };
+            let u = interval(a);
+            let v = interval(b);
+            if u[1] < v[0] || v[1] < u[0] {
+                return false;
+            }
+        }
+    }
+    true
+}
+#[derive(Deserialize)]
+pub struct Calibration {
+    pub rows: BTreeMap<u8, Vec<Row>>,
+    pub anchors: BTreeMap<u8, Vec<[u32; 4]>>,
+    pub foreground: BTreeMap<u8, Vec<Polygon>>,
+    pub excluded: BTreeMap<u8, Vec<Polygon>>,
+    pub edge_box: Rect,
+    pub edge_patches: Vec<[u32; 4]>,
+    samples: Vec<Vec<Point>>,
+}
+impl Calibration {
+    pub fn load() -> Self {
+        serde_json::from_str(include_str!("../calibration.json")).expect("built-in calibration")
+    }
+    pub fn covers(&self, b: Rect, index: usize) -> bool {
+        let points = &self.samples[index];
+        let width = (b[2] - b[0]).max(1.);
+        let height = (b[3] - b[1]).max(1.);
+        let count = points
+            .iter()
+            .filter(|[x, y]| {
+                let u = (x - b[0]) / width;
+                let v = (y - b[1]) / height;
+                (0.0..=1.).contains(&u)
+                    && (0.0..=1.).contains(&v)
+                    && (index == 0 || (u - v).abs() <= 0.45)
+            })
+            .count();
+        count * 2 >= points.len()
+    }
+    pub fn gaps(&self, ch: u8, boxes: &[Rect]) -> Vec<Polygon> {
+        let mut gaps: Vec<_> = self.rows[&ch].iter().flat_map(|r| r.gaps(boxes)).collect();
+        if let Some(zones) = self.foreground.get(&ch) {
+            gaps.extend(
+                zones
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !boxes.iter().any(|b| self.covers(*b, *i)))
+                    .map(|(_, z)| z.clone()),
+            );
+        }
+        if let Some(zones) = self.excluded.get(&ch) {
+            gaps.retain(|g| !zones.iter().any(|z| intersects(g, z)))
+        }
+        gaps
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn foreground_and_exclusions() {
+        let c = Calibration::load();
+        let gaps = c.gaps(5, &[]);
+        for z in &c.foreground[&5] {
+            assert!(gaps.contains(z));
+        }
+        for z in &c.excluded[&5] {
+            assert!(gaps.iter().all(|g| !intersects(g, z)));
+        }
+        assert!(c.covers(c.edge_box, 2));
+        assert!(!c.covers(c.edge_box, 0));
+    }
+}

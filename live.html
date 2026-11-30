@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Парковка за шлагбаумом</title>
+<style>
+*{box-sizing:border-box}body{margin:3rem auto;padding:0 1rem;max-width:62rem;background:#f6f6f3;color:#202521;font:1rem/1.5 system-ui,sans-serif}h1{font-size:clamp(1.7rem,5vw,2.6rem)}form{display:flex;gap:1rem;align-items:end;flex-wrap:wrap}label{display:grid;gap:.35rem}button,input{font:inherit;padding:.6rem 1rem;border-radius:.4rem;border:1px solid #949991}button{background:#224930;color:white;cursor:pointer}button:disabled{opacity:.6}figure{margin:1rem 0}img{max-width:100%;display:block}figcaption{font-weight:600;margin-bottom:.25rem}#result{margin-top:1.5rem}
+</style>
+<main><h1>Парковка за шлагбаумом</h1>
+<form id="check"><label>Пароль регистратора<input name="password" type="password" autocomplete="off" PASSWORD_REQUIRED></label>
+<button type="submit" value="free">Есть места?</button><button type="submit" value="all">Показать все камеры</button></form>
+<section id="result" aria-live="polite"></section></main>
+<script>
+const form = document.querySelector('form'), result = document.querySelector('#result');
+form.onsubmit = async event => {
+  event.preventDefault();
+  const buttons = form.querySelectorAll('button'), password = form.elements.password;
+  const view = event.submitter?.value || 'free';
+  buttons.forEach(button => button.disabled = true);
+  result.textContent = 'Получаю свежие кадры…';
+  const id = crypto.randomUUID(), headers = {'X-Parking-Token':'TOKEN_VALUE'};
+  const controller = new AbortController();
+  let count = 0, timer;
+  const progress = document.createElement('p');
+  progress.textContent = result.textContent;
+  result.replaceChildren(progress);
+  async function update() {
+    try {
+      const r = await fetch('/progress?' + new URLSearchParams({id,after:count}), {headers,signal:controller.signal,cache:'no-store'});
+      if (r.ok) {
+        const partial = await r.json();
+        if (controller.signal.aborted) return;
+        progress.textContent = `Проверено камер: ${partial.done} из ${partial.total}`;
+        for (const photo of partial.photos) { result.insertAdjacentHTML('beforeend', photo); count++; }
+      }
+    } catch {}
+    if (!controller.signal.aborted) timer = setTimeout(update, 800);
+  }
+  timer = setTimeout(update, 800);
+  try {
+    const response = await fetch('/check', {method:'POST', headers:{'X-Parking-Token':'TOKEN_VALUE'},
+      body:new URLSearchParams({password:password.value,view,id}), cache:'no-store'});
+    const body = await response.text();
+    if (response.ok && response.headers.get('Content-Type').startsWith('text/html')) result.innerHTML = body;
+    else result.textContent = body;
+    if (response.ok) {password.value='';password.required=false;}
+    if (response.status===401) {password.value='';password.required=true;password.focus();}
+  } catch {result.textContent='Локальный сервис недоступен.';}
+  finally {controller.abort();clearTimeout(timer);buttons.forEach(button => button.disabled = false);}
+};
+</script></html>
