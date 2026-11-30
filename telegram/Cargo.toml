@@ -1,0 +1,12 @@
+[package]
+name = "parking-telegram"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+curl = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

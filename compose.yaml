@@ -18,3 +18,19 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+  telegram:
+    profiles: [telegram]
+    build: ./telegram
+    restart: unless-stopped
+    depends_on:
+      parking:
+        condition: service_healthy
+    volumes:
+      - ./.private/telegram.local.json:/run/secrets/telegram.json:ro
+      - telegram-state:/state
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 160m
+volumes:
+  telegram-state:

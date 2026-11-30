@@ -23,3 +23,10 @@
 !/Парковка онлайн.cmd
 !/Проверить парковку.cmd
 !/rust/inspect.ps1
+!/telegram/
+!/telegram/.dockerignore
+!/telegram/Dockerfile
+!/telegram/Cargo.toml
+!/telegram/Cargo.lock
+!/telegram/src/
+!/telegram/src/*.rs
