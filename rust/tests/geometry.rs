@@ -10,6 +10,17 @@ proptest! {
     }
 }
 #[test]
+fn long_open_row_has_a_space_for_each_car_that_fits() {
+    let cal = Calibration::load();
+    // Channel 12 in daylight: vehicles at both ends, the middle is empty.
+    let occupied = [[0., 560., 140., 725.], [1740., 570., 1919., 762.]];
+    let spaces = cal.gaps(12, &occupied);
+    assert!(spaces.len() >= 5);
+    for pair in spaces.windows(2) {
+        assert!(pair[0][3][0] <= pair[1][0][0] + 0.01);
+    }
+}
+#[test]
 fn occupied_row_and_removed_sedan() {
     let cal = Calibration::load();
     let mut boxes = vec![

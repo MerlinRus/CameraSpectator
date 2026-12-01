@@ -57,14 +57,42 @@ impl Row {
     }
     fn gaps(&self, boxes: &[Rect]) -> Vec<Polygon> {
         let intervals = self.intervals(boxes);
+        let [lo, hi] = self.span;
+        // Both bumpers must fit inside the visible row. Front corners are
+        // shifted horizontally by perspective relative to the rear corners.
+        let front_lo = lo + self.shift[0];
+        let front_hi = hi + self.shift[1];
+        let rear_at = |front| lo + (front - front_lo) * (hi - lo) / (front_hi - front_lo);
         let mut end = intervals[0][1];
         let mut gaps = Vec::new();
         for [start, next_end] in intervals.into_iter().skip(1) {
-            let middle = (start + end) / 2.;
-            let needed = self.at(self.needed, middle);
-            if start - end >= needed {
-                let left = middle - needed / 2.;
-                let right = middle + needed / 2.;
+            let left = end.max(lo).max(rear_at(lo));
+            let right = start.min(hi).min(rear_at(hi));
+            end = end.max(next_end);
+            if left >= right {
+                continue;
+            }
+            // With linearly varying parking width, the width at the midpoint
+            // equals the width at the left edge divided by (1 - slope / 2).
+            let slope = (self.needed[1] - self.needed[0]) / (hi - lo);
+            let mut cursor = left;
+            let mut centers = Vec::new();
+            loop {
+                let width = self.at(self.needed, cursor) / (1. - slope / 2.);
+                if width <= 0. || cursor + width > right {
+                    break;
+                }
+                centers.push(cursor + width / 2.);
+                cursor += width;
+            }
+            if centers.is_empty() {
+                continue;
+            }
+            // Spread remaining clearance across the row, centering a lone car.
+            let stretch = (right - left) / (cursor - left);
+            for center in centers {
+                let x = left + (center - left) * stretch;
+                let half_width = self.at(self.needed, x) / 2.;
                 let rear = |x| [x, self.at(self.rear, x)];
                 let front = |x| {
                     [
@@ -72,15 +100,13 @@ impl Row {
                         self.at(self.rear, x) - self.at(self.depth, x),
                     ]
                 };
-                let shape = vec![rear(left), front(left), front(right), rear(right)];
-                if shape
-                    .iter()
-                    .all(|p| (self.span[0]..=self.span[1]).contains(&p[0]))
-                {
-                    gaps.push(shape);
-                }
+                gaps.push(vec![
+                    rear(x - half_width),
+                    front(x - half_width),
+                    front(x + half_width),
+                    rear(x + half_width),
+                ]);
             }
-            end = end.max(next_end);
         }
         gaps
     }

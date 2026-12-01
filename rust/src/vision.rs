@@ -84,7 +84,7 @@ pub struct Engine {
     session: Session,
     dynamic_rows: bool,
     input: Vec<f32>,
-    landmarks: HashMap<u8, GrayImage>,
+    landmarks: HashMap<u8, Vec<GrayImage>>,
     edge: GrayImage,
     cache: HashMap<u8, Cache>,
 }
@@ -93,7 +93,17 @@ impl Engine {
         let calibration = Calibration::load();
         let mut landmarks = HashMap::new();
         for ch in calibration.rows.keys() {
-            landmarks.insert(*ch, image::open(format!("landmarks-{ch}.png"))?.to_luma8());
+            let mut views = vec![image::open(format!("landmarks-{ch}.png"))?.to_luma8()];
+            let day = format!("landmarks-day-{ch}.png");
+            if std::path::Path::new(&day).is_file() {
+                views.push(image::open(day)?.to_luma8());
+            }
+            let height = calibration.anchors[ch].len() as u32 * 24;
+            ensure!(
+                views.iter().all(|view| view.dimensions() == (48, height)),
+                "invalid landmark dimensions for channel {ch}"
+            );
+            landmarks.insert(*ch, views);
         }
         let edge = image::open("edge-car-5.png")?.to_luma8();
         let dynamic_rows = std::path::Path::new("yolox-rows.onnx").is_file();
@@ -116,12 +126,9 @@ impl Engine {
         })
     }
     pub fn same_view(&self, frame: &RgbImage, ch: u8) -> bool {
-        matches(
-            frame,
-            &self.calibration.anchors[&ch],
-            &self.landmarks[&ch],
-            0.75,
-        )
+        self.landmarks[&ch]
+            .iter()
+            .any(|view| matches(frame, &self.calibration.anchors[&ch], view, 0.75))
     }
     pub fn detect(&mut self, frame: &RgbImage, ch: u8) -> Result<(Vec<Rect>, bool)> {
         let (boxes, reused, _) = self.detect_for_check(frame, ch, false)?;
