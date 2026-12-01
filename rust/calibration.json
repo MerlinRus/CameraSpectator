@@ -11,6 +11,7 @@
         "shift": [90, -140],
         "width": [52, 200],
         "needed": [90, 275],
+        "spacing": [150, 380],
         "depth": [50, 125],
         "tolerance": 75
       }
@@ -22,6 +23,7 @@
         "shift": [220, 37.6],
         "width": [145, 221.8],
         "needed": [220, 296.8],
+        "spacing": [255, 350],
         "depth": [110, 177.2],
         "tolerance": 100
       }
@@ -33,6 +35,7 @@
         "shift": [90, -40],
         "width": [185, 190],
         "needed": [250, 255],
+        "spacing": [335, 305],
         "depth": [68, 80],
         "tolerance": 75
       }
@@ -44,6 +47,7 @@
         "shift": [205, -120],
         "width": [180, 155],
         "needed": [272, 225],
+        "spacing": [380, 310],
         "depth": [165, 100],
         "tolerance": 100
       }
@@ -55,6 +59,7 @@
         "shift": [190, 25],
         "width": [175, 190],
         "needed": [260, 260],
+        "spacing": [295, 290],
         "depth": [96, 95],
         "tolerance": 100
       }
@@ -66,6 +71,7 @@
         "shift": [205, 25],
         "width": [193, 170],
         "needed": [280, 245],
+        "spacing": [370, 275],
         "depth": [125, 140],
         "tolerance": 100
       }
@@ -77,6 +83,7 @@
         "shift": [70, -100],
         "width": [155, 190],
         "needed": [250, 295],
+        "spacing": [430, 445],
         "depth": [75, 110],
         "tolerance": 60
       }

@@ -15,9 +15,26 @@ fn long_open_row_has_a_space_for_each_car_that_fits() {
     // Channel 12 in daylight: vehicles at both ends, the middle is empty.
     let occupied = [[0., 560., 140., 725.], [1740., 570., 1919., 762.]];
     let spaces = cal.gaps(12, &occupied);
-    assert!(spaces.len() >= 5);
+    assert_eq!(spaces.len(), 5);
     for pair in spaces.windows(2) {
         assert!(pair[0][3][0] <= pair[1][0][0] + 0.01);
+    }
+}
+#[test]
+fn channel_14_counts_one_or_two_departures_from_an_occupied_row() {
+    let cal = Calibration::load();
+    // Keep the edge vehicles fixed while removing the two fully visible cars.
+    let edges = [[657., 579., 787., 686.], [1832., 569., 1915., 771.]];
+    let sedan = [988., 625., 1376., 787.];
+    let suv = [1539., 618., 1802., 785.];
+    for (parked, expected) in [
+        (vec![sedan, suv], 0),
+        (vec![suv], 1),
+        (vec![sedan], 1),
+        (vec![], 2),
+    ] {
+        let boxes = [edges.as_slice(), &parked].concat();
+        assert_eq!(cal.gaps(14, &boxes).len(), expected);
     }
 }
 #[test]

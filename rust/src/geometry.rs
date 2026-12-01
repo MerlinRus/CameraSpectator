@@ -12,6 +12,7 @@ pub struct Row {
     shift: Point,
     width: Point,
     needed: Point,
+    spacing: Option<Point>,
     depth: Point,
     tolerance: f32,
 }
@@ -63,22 +64,26 @@ impl Row {
         let front_lo = lo + self.shift[0];
         let front_hi = hi + self.shift[1];
         let rear_at = |front| lo + (front - front_lo) * (hi - lo) / (front_hi - front_lo);
+        // A single vehicle can use a tight opening. For a group, reserve the
+        // spacing measured between parked cars on this camera's occupied row.
+        let spacing = self.spacing.unwrap_or(self.needed);
+        let slope = (spacing[1] - spacing[0]) / (hi - lo);
         let mut end = intervals[0][1];
         let mut gaps = Vec::new();
         for [start, next_end] in intervals.into_iter().skip(1) {
             let left = end.max(lo).max(rear_at(lo));
             let right = start.min(hi).min(rear_at(hi));
             end = end.max(next_end);
-            if left >= right {
+            let middle = (left + right) / 2.;
+            if right - left < self.at(self.needed, middle) {
                 continue;
             }
             // With linearly varying parking width, the width at the midpoint
             // equals the width at the left edge divided by (1 - slope / 2).
-            let slope = (self.needed[1] - self.needed[0]) / (hi - lo);
             let mut cursor = left;
             let mut centers = Vec::new();
             loop {
-                let width = self.at(self.needed, cursor) / (1. - slope / 2.);
+                let width = self.at(spacing, cursor) / (1. - slope / 2.);
                 if width <= 0. || cursor + width > right {
                     break;
                 }
@@ -86,7 +91,8 @@ impl Row {
                 cursor += width;
             }
             if centers.is_empty() {
-                continue;
+                centers.push(middle);
+                cursor = right;
             }
             // Spread remaining clearance across the row, centering a lone car.
             let stretch = (right - left) / (cursor - left);
