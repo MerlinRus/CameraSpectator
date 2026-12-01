@@ -21,6 +21,13 @@ fn long_open_row_has_a_space_for_each_car_that_fits() {
     }
 }
 #[test]
+fn channel_14_ignores_playground_tires_behind_the_row() {
+    let cal = Calibration::load();
+    let row = &cal.rows[&14][0];
+    assert!(!row.contains([1284., 649., 1379., 686.]));
+    assert!(row.contains([988., 625., 1376., 787.]));
+}
+#[test]
 fn occupied_row_and_removed_sedan() {
     let cal = Calibration::load();
     let mut boxes = vec![
