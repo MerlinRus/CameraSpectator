@@ -62,8 +62,38 @@ fn occupied_row_and_removed_sedan() {
     assert!(!cal.rows[&8][0].clearly_full(&[]));
     let gaps = cal.gaps(8, &boxes);
     assert_eq!(gaps.len(), 1);
+    assert_eq!(
+        cal.numbered_gaps(8, &boxes)
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [3]
+    );
+    boxes.pop(); // The rightmost car at the barrier also leaves.
+    assert_eq!(
+        cal.numbered_gaps(8, &boxes)
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
     let x = gaps[0].iter().map(|p| p[0]).sum::<f32>() / 4.;
     assert!((889.0..1335.).contains(&x));
+}
+#[test]
+fn overlapping_end_views_keep_the_same_sedan_number() {
+    let c = Calibration::load();
+    let main = c.numbered_gaps(5, &[[1756., 423., 1918., 547.]]);
+    let other = c.numbered_gaps(
+        14,
+        &[
+            [657., 579., 787., 686.],
+            [1539., 618., 1802., 785.],
+            [1832., 569., 1915., 771.],
+        ],
+    );
+    assert!(main.contains_key(&17) && other.contains_key(&17));
+    assert!(c.numbered_gaps(9, &[]).is_empty()); // Overview outside the start of the row.
 }
 #[test]
 fn foreground_spots_clear_independently() {

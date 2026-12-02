@@ -35,6 +35,13 @@ struct Reply(u16, &'static str, String);
 fn plain(code: u16, s: impl Into<String>) -> Reply {
     Reply(code, "text/plain", s.into())
 }
+fn camera_label(ch: u8) -> String {
+    if (5..=9).contains(&ch) {
+        format!("Камера {}", ch + 1)
+    } else {
+        format!("Доп. ракурс · канал {ch}")
+    }
+}
 fn clock() -> String {
     let t = (SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -51,6 +58,7 @@ struct FrameResult {
     failed: Option<&'static str>,
     reused: bool,
     overview: bool,
+    numbers: Vec<u16>,
 }
 
 fn analyze(
@@ -64,12 +72,13 @@ fn analyze(
     let mut frame = capture?.decode()?;
     let label = if engine.same_view(&frame, ch) {
         let (boxes, reused, overview) = engine.detect_for_check(&frame, ch, !all)?;
-        let gaps = engine.calibration.gaps(ch, &boxes);
+        let gaps = engine.calibration.numbered_gaps(ch, &boxes);
+        result.numbers.extend(gaps.keys().copied());
         result.reused = reused;
         result.overview = overview;
         result.checked = Some(
             json!({"time":taken,"cars":if overview{None}else{Some(boxes.len())},
-            "gaps":gaps.len(),"overview_only":overview}),
+            "gaps":gaps.len(),"place_numbers":gaps.keys().collect::<Vec<_>>(),"overview_only":overview}),
         );
         if !all && gaps.is_empty() {
             return Ok(result);
@@ -85,7 +94,18 @@ fn analyze(
             &[]
         };
         annotate(&mut frame, &boxes, &gaps, excluded);
-        format!("машин: {}, возможных мест: {}", boxes.len(), gaps.len())
+        if !engine.calibration.has_numbered_row(ch) {
+            "обзор въезда".to_owned()
+        } else if gaps.is_empty() {
+            format!("машин: {}, возможных мест: 0", boxes.len())
+        } else {
+            let ids = gaps
+                .keys()
+                .map(|id| format!("№{id}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Возможные места: {ids}")
+        }
     } else {
         result.failed = Some("не совпали ориентиры");
         if !all {
@@ -96,7 +116,7 @@ fn analyze(
     let preview = image::imageops::resize(&frame, 1280, 720, image::imageops::FilterType::Triangle);
     let mut bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut bytes, 82).encode_image(&preview)?;
-    result.photo=Some(format!("<figure><figcaption>Канал {ch} · {taken} · {label}</figcaption><img alt=\"Свежий снимок канала {ch}\" src=\"data:image/jpeg;base64,{}\"></figure>",STANDARD.encode(bytes)));
+    result.photo=Some(format!("<figure><figcaption>{} · {taken} · {label}</figcaption><img alt=\"Свежий снимок парковки\" src=\"data:image/jpeg;base64,{}\"></figure>",camera_label(ch), STANDARD.encode(bytes)));
     Ok(result)
 }
 
@@ -112,6 +132,7 @@ fn run(
     let mut checked = serde_json::Map::new();
     let mut failed = serde_json::Map::new();
     let mut photos = Vec::new();
+    let mut numbers = std::collections::BTreeSet::new();
     let mut reused = 0;
     let mut overviews = 0;
     let mut pending = std::collections::BTreeMap::new();
@@ -174,6 +195,7 @@ fn run(
                 if let Some(reason) = frame.failed {
                     failed.insert(ch.to_string(), json!(reason));
                 }
+                numbers.extend(frame.numbers);
                 reused += usize::from(frame.reused);
                 overviews += usize::from(frame.overview);
                 let mut view = progress.lock().unwrap();
@@ -198,7 +220,7 @@ fn run(
                 .filter_map(|ch| failed
                     .get(&ch.to_string())
                     .and_then(Value::as_str)
-                    .map(|why| format!("{ch} ({why})")))
+                    .map(|why| format!("{} ({why})", camera_label(*ch))))
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -210,23 +232,28 @@ fn run(
             plain(503, warning)
         }
     } else {
-        Reply(
-            200,
-            "text/html",
-            format!(
-                "{}{}",
-                if warning.is_empty() {
-                    String::new()
-                } else {
-                    format!("<p>{warning}</p>")
-                },
-                photos.concat()
-            ),
-        )
+        let ids = numbers
+            .iter()
+            .map(|id| format!("№{id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut lines = Vec::new();
+        if !ids.is_empty() {
+            lines.push(format!("Возможные свободные места: {ids}"));
+        }
+        if !warning.is_empty() {
+            lines.push(warning);
+        }
+        let header = if lines.is_empty() {
+            String::new()
+        } else {
+            format!("<p>{}</p>", lines.join(". "))
+        };
+        Reply(200, "text/html", format!("{header}{}", photos.concat()))
     };
     Ok((
         reply,
-        json!({"state":if failed.is_empty(){"ok"}else{"partial"},"checked":checked,"failed":failed,"photos":photos.len(),"reused":reused,"overview_only":overviews,"elapsed_ms":now.elapsed().as_millis()}),
+        json!({"state":if failed.is_empty(){"ok"}else{"partial"},"checked":checked,"place_numbers":numbers,"failed":failed,"photos":photos.len(),"reused":reused,"overview_only":overviews,"elapsed_ms":now.elapsed().as_millis()}),
     ))
 }
 impl App {

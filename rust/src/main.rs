@@ -55,10 +55,10 @@ fn main() -> Result<()> {
                     .to_rgb8();
                 ensure!(engine.same_view(&frame, ch), "Ракурс не подтверждён: {ch}");
                 let (boxes, _) = engine.detect(&frame, ch)?;
-                let gaps = engine.calibration.gaps(ch, &boxes);
+                let gaps = engine.calibration.numbered_gaps(ch, &boxes);
                 println!(
                     "{}",
-                    serde_json::json!({"file":path.file_name().unwrap().to_string_lossy(),"boxes":boxes,"gaps":gaps})
+                    serde_json::json!({"file":path.file_name().unwrap().to_string_lossy(),"boxes":boxes,"gaps":gaps.values().collect::<Vec<_>>(),"place_numbers":gaps.keys().collect::<Vec<_>>()})
                 );
                 if args[0] == "inspect" {
                     if let Some(out) = args.get(3) {

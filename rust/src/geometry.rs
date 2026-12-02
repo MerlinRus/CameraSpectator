@@ -147,10 +147,17 @@ pub fn intersects(a: &Polygon, b: &Polygon) -> bool {
     true
 }
 #[derive(Deserialize)]
+struct PlaceRow {
+    first: u16,
+    centers: Vec<f32>,
+}
+#[derive(Deserialize)]
 pub struct Calibration {
     #[serde(default)]
     pub detection_bands: BTreeMap<u8, [u32; 2]>,
     pub rows: BTreeMap<u8, Vec<Row>>,
+    place_rows: BTreeMap<u8, Vec<PlaceRow>>,
+    foreground_numbers: BTreeMap<u8, Vec<u16>>,
     pub anchors: BTreeMap<u8, Vec<[u32; 4]>>,
     pub foreground: BTreeMap<u8, Vec<Polygon>>,
     pub excluded: BTreeMap<u8, Vec<Polygon>>,
@@ -177,6 +184,51 @@ impl Calibration {
             })
             .count();
         count * 2 >= points.len()
+    }
+    pub fn numbered_gaps(&self, ch: u8, boxes: &[Rect]) -> BTreeMap<u16, Polygon> {
+        let mut places = BTreeMap::new();
+        let Some(layout) = self.place_rows.get(&ch) else {
+            return places;
+        };
+        let mut distances = BTreeMap::new();
+        for gap in self.gaps(ch, boxes) {
+            if let Some(i) = self
+                .foreground
+                .get(&ch)
+                .and_then(|zones| zones.iter().position(|p| p == &gap))
+            {
+                places.insert(self.foreground_numbers[&ch][i], gap);
+                continue;
+            }
+            // Use the rear corners to select the row, then the footprint center
+            // to identify the physical position regardless of other vacancies.
+            let rear_x = (gap[0][0] + gap[3][0]) / 2.;
+            let x = gap.iter().map(|p| p[0]).sum::<f32>() / gap.len() as f32;
+            let Some((_, ids)) = self.rows[&ch]
+                .iter()
+                .zip(layout)
+                .find(|(row, _)| (row.span[0]..=row.span[1]).contains(&rear_x))
+            else {
+                continue;
+            };
+            if let Some((index, distance)) = ids
+                .centers
+                .iter()
+                .enumerate()
+                .map(|(i, center)| (i, (x - center).abs()))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                let id = ids.first + index as u16;
+                if distances.get(&id).is_none_or(|&old| distance < old) {
+                    distances.insert(id, distance);
+                    places.insert(id, gap);
+                }
+            }
+        }
+        places
+    }
+    pub fn has_numbered_row(&self, ch: u8) -> bool {
+        self.place_rows.contains_key(&ch)
     }
     pub fn gaps(&self, ch: u8, boxes: &[Rect]) -> Vec<Polygon> {
         let mut gaps: Vec<_> = self.rows[&ch].iter().flat_map(|r| r.gaps(boxes)).collect();

@@ -15,7 +15,12 @@ fn line(frame: &mut RgbImage, a: Point, b: Point, color: [u8; 3], radius: i32) {
         }
     }
 }
-pub fn annotate(frame: &mut RgbImage, boxes: &[Rect], gaps: &[Polygon], excluded: &[Polygon]) {
+pub fn annotate(
+    frame: &mut RgbImage,
+    boxes: &[Rect],
+    gaps: &std::collections::BTreeMap<u16, Polygon>,
+    excluded: &[Polygon],
+) {
     for z in excluded {
         line(frame, z[0], z[2], [70, 137, 255], 3);
         line(frame, z[1], z[3], [70, 137, 255], 3);
@@ -38,12 +43,12 @@ pub fn annotate(frame: &mut RgbImage, boxes: &[Rect], gaps: &[Polygon], excluded
         [7, 5, 7, 5, 7],
         [7, 5, 7, 1, 7],
     ];
-    for (i, p) in gaps.iter().enumerate() {
+    for (id, p) in gaps {
         let green = [38, 250, 85];
         for (a, b) in p.iter().zip(p.iter().cycle().skip(1)) {
             line(frame, *a, *b, green, 3);
         }
-        let text = (i + 1).to_string();
+        let text = id.to_string();
         let x = p.iter().map(|q| q[0]).sum::<f32>() / p.len() as f32 - (text.len() * 12) as f32;
         let y = p.iter().map(|q| q[1]).sum::<f32>() / p.len() as f32 - 15.;
         for (j, d) in text.bytes().enumerate() {
