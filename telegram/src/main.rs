@@ -38,6 +38,7 @@ fn main() -> Result<()> {
         allow: config.allowed_users,
     };
     let me = bot.json("getMe", json!({}))?;
+    bot.configure_menu()?;
     eprintln!(
         "Telegram ready: @{}",
         me["username"].as_str().unwrap_or("bot")

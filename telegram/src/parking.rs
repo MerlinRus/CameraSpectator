@@ -40,11 +40,47 @@ fn parse(page: &str) -> Result<ResultPage> {
             !page.contains('<') && !page.is_empty() && page.len() < 4096,
             "unexpected response"
         );
-        Some(page.into())
+        Some(summary(page))
     } else {
-        between(page, "<p>", "</p>").map(String::from)
+        between(page, "<p>", "</p>").map(summary)
     };
     Ok(ResultPage { text, photos })
+}
+
+fn summary(text: &str) -> String {
+    const PLACES: &str = "Возможные свободные места: ";
+    const ERRORS: &str = "Не удалось проверить: ";
+    let (places, errors) = if let Some(rest) = text.strip_prefix(PLACES) {
+        rest.split_once(". Не удалось проверить: ")
+            .unwrap_or((rest, ""))
+    } else if let Some(errors) = text.strip_prefix(ERRORS) {
+        ("", errors)
+    } else {
+        return text.to_owned();
+    };
+    let mut sections = Vec::new();
+    if !places.is_empty() {
+        sections.push(format!(
+            "Свободны места:\n• {}",
+            places.replace(", ", "\n• ")
+        ));
+    }
+    if !errors.is_empty() {
+        let lines = errors
+            .split(", ")
+            .map(|entry| {
+                if let Some((camera, why)) =
+                    entry.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+                {
+                    format!("• {camera} — {why}")
+                } else {
+                    format!("• {entry}")
+                }
+            })
+            .collect::<Vec<_>>();
+        sections.push(format!("Ошибки:\n{}", lines.join("\n")));
+    }
+    sections.join("\n\n")
 }
 
 fn first_photo(url: &str, headers: &[&str]) -> Option<Photo> {
@@ -112,7 +148,17 @@ mod tests {
         let page=parse("<p>Не удалось проверить: 8</p><figure><figcaption>Канал 5</figcaption><img src=\"data:image/jpeg;base64,/9j/2Q==\"></figure>").unwrap();
         assert_eq!(page.photos[0].caption, "Канал 5");
         assert_eq!(page.photos[0].jpeg, [255, 216, 255, 217]);
-        assert_eq!(page.text.as_deref(), Some("Не удалось проверить: 8"));
+        assert_eq!(page.text.as_deref(), Some("Ошибки:\n• 8"));
         assert!(parse("<figure><figcaption>broken</figcaption></figure>").is_err());
+    }
+    #[test]
+    fn separates_places_and_camera_failures() {
+        assert_eq!(summary("Возможные свободные места: №2, №8. Не удалось проверить: Камера 10 (не совпали ориентиры), Доп. ракурс · канал 14 (просмотр отклонён)"),
+            "Свободны места:\n• №2\n• №8\n\nОшибки:\n• Камера 10 — не совпали ориентиры\n• Доп. ракурс · канал 14 — просмотр отклонён");
+        assert_eq!(
+            summary("Возможные свободные места: №3"),
+            "Свободны места:\n• №3"
+        );
+        assert_eq!(summary("Свободных мест нет"), "Свободных мест нет");
     }
 }

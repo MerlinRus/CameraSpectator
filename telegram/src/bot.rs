@@ -27,6 +27,23 @@ pub struct Bot {
     pub allow: Vec<i64>,
 }
 impl Bot {
+    pub fn configure_menu(&self) -> Result<()> {
+        self.json(
+            "setMyCommands",
+            json!({
+                "scope": {"type": "all_private_chats"},
+                "commands": [
+                    {"command": "free", "description": "Проверить свободные места"},
+                    {"command": "all", "description": ALL}
+                ]
+            }),
+        )?;
+        self.json(
+            "setChatMenuButton",
+            json!({"menu_button": {"type": "commands"}}),
+        )?;
+        Ok(())
+    }
     fn api<'a>(
         &self,
         method: &str,
